@@ -25,6 +25,7 @@ ARENA_LOCK = Lock()
 ARENA_ROOMS = {}
 ARENA_ROOM_PATTERN = re.compile(r"^[A-Z0-9-]{1,16}$")
 ARENA_COLORS = ["#55e4bd", "#72b7ff", "#ffca72", "#bd9cff", "#ff7b99"]
+ARENA_BOT_TRAIL_POINTS = 28
 
 HOST = "0.0.0.0"
 PORT = int(os.environ.get("PORT", os.environ.get("SNAKE_PORT", "8001")))
@@ -55,6 +56,114 @@ def update_best_score(score):
 
 def arena_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def make_arena_bot(name, x, y, color):
+    angle = random.uniform(-math.pi, math.pi)
+    return {
+        "id": f"bot-{name.lower()}",
+        "name": name,
+        "x": x,
+        "y": y,
+        "angle": angle,
+        "mass": 10.0,
+        "score": 0,
+        "alive": True,
+        "color": color,
+        "points": [
+            {"x": x - math.cos(angle) * index * 5, "y": y - math.sin(angle) * index * 5}
+            for index in range(28)
+        ],
+    }
+
+
+def drop_arena_food(room, snake):
+    points = snake["points"][::4] or [{"x": snake["x"], "y": snake["y"]}]
+    for point in points:
+        room["food"].append({
+            "id": secrets.token_hex(8),
+            "x": point["x"],
+            "y": point["y"],
+            "color": snake["color"],
+            "r": 7,
+        })
+
+
+def advance_arena_bots(room, now):
+    elapsed = max(0.0, min(0.5, now - room["bot_updated"]))
+    room["bot_updated"] = now
+    for bot in room["bots"]:
+        if not bot["alive"]:
+            continue
+        nearest = None
+        nearest_distance = 360.0
+        for pellet in room["food"]:
+            distance = math.hypot(pellet["x"] - bot["x"], pellet["y"] - bot["y"])
+            if distance < nearest_distance:
+                nearest = pellet
+                nearest_distance = distance
+
+        target = bot["angle"]
+        if nearest is not None:
+            target = math.atan2(nearest["y"] - bot["y"], nearest["x"] - bot["x"])
+        if bot["x"] < 180:
+            target = 0
+        if bot["x"] > 2020:
+            target = math.pi
+        if bot["y"] < 180:
+            target = math.pi / 2
+        if bot["y"] > 2020:
+            target = -math.pi / 2
+
+        delta = (target - bot["angle"] + math.pi * 3) % (math.pi * 2) - math.pi
+        bot["angle"] += max(-3.2 * elapsed, min(3.2 * elapsed, delta))
+        previous_x, previous_y = bot["x"], bot["y"]
+        bot["x"] = max(18, min(2182, bot["x"] + math.cos(bot["angle"]) * 90 * elapsed))
+        bot["y"] = max(18, min(2182, bot["y"] + math.sin(bot["angle"]) * 90 * elapsed))
+        distance = math.hypot(bot["x"] - previous_x, bot["y"] - previous_y)
+        samples = math.ceil(distance / 5)
+        for sample in range(1, samples + 1):
+            ratio = sample / samples
+            bot["points"].insert(0, {
+                "x": previous_x + (bot["x"] - previous_x) * ratio,
+                "y": previous_y + (bot["y"] - previous_y) * ratio,
+            })
+        del bot["points"][ARENA_BOT_TRAIL_POINTS:]
+
+        other_snakes = [
+            snake for snake in room["bots"] if snake is not bot and snake["alive"]
+        ]
+        other_snakes.extend(
+            snake for snake in room["players"].values() if snake["alive"]
+        )
+        for other in other_snakes:
+            if any(
+                math.hypot(bot["x"] - point["x"], bot["y"] - point["y"]) < 14
+                for point in other["points"][8::3]
+            ):
+                bot["alive"] = False
+                drop_arena_food(room, bot)
+                break
+        if not bot["alive"]:
+            continue
+
+        collected = [
+            pellet for pellet in room["food"]
+            if math.hypot(bot["x"] - pellet["x"], bot["y"] - pellet["y"]) < 20 + pellet["r"]
+        ]
+        if collected:
+            collected_ids = {pellet["id"] for pellet in collected}
+            room["food"] = [pellet for pellet in room["food"] if pellet["id"] not in collected_ids]
+            bot["mass"] += 0.4 * len(collected)
+            bot["score"] += len(collected)
+            for _ in collected:
+                room["food"].append({
+                    "id": secrets.token_hex(8),
+                    "x": random.uniform(30, 2170),
+                    "y": random.uniform(30, 2170),
+                    "color": random.choice(ARENA_COLORS),
+                    "r": random.uniform(4, 8),
+                })
 
 
 def sync_arena_player(data):
@@ -105,6 +214,12 @@ def sync_arena_player(data):
                 "players": {},
                 "food": [],
                 "updated": now,
+                "bot_updated": now,
+                "bots": [
+                    make_arena_bot(name, random.uniform(250, 1950), random.uniform(250, 1950),
+                                   ARENA_COLORS[(index + 1) % len(ARENA_COLORS)])
+                    for index, name in enumerate(("Nova", "Orbit", "Pixel", "Mango", "Luna", "Comet", "Rex"))
+                ],
             }
             for _ in range(260):
                 room["food"].append({
@@ -127,14 +242,34 @@ def sync_arena_player(data):
             "angle": float(data["angle"]),
             "mass": 10.0 if reset else max(10.0, min(5000.0, float(data["mass"]))),
             "score": score,
-            "alive": alive,
+            "alive": alive and (reset or current is None or current["alive"]),
             "color": color,
             "points": points,
             "seen": now,
         }
         room["players"][player_id] = player
+        advance_arena_bots(room, now)
 
-        if alive:
+        died = current is not None and current["alive"] and not alive
+        if player["alive"] and not reset:
+            opponents = [
+                snake for key, snake in room["players"].items()
+                if key != player_id and snake["alive"]
+            ]
+            opponents.extend(bot for bot in room["bots"] if bot["alive"])
+            for opponent in opponents:
+                if any(
+                    math.hypot(player["x"] - point["x"], player["y"] - point["y"]) < 14
+                    for point in opponent["points"][8::3]
+                ):
+                    player["alive"] = False
+                    died = True
+                    break
+
+        if died:
+            drop_arena_food(room, player)
+
+        if player["alive"]:
             remaining_food = []
             collected = 0
             for pellet in room["food"]:
@@ -155,11 +290,22 @@ def sync_arena_player(data):
                 })
 
         room["updated"] = now
+        leaderboard = [
+            {"name": snake["name"], "score": snake["score"], "bot": False}
+            for snake in room["players"].values() if snake["alive"]
+        ]
+        leaderboard.extend(
+            {"name": bot["name"], "score": bot["score"], "bot": True}
+            for bot in room["bots"] if bot["alive"]
+        )
+        leaderboard.sort(key=lambda entry: entry["score"], reverse=True)
         return {
             "players": [
                 {key: value for key, value in other.items() if key != "seen"}
                 for other in room["players"].values()
             ],
+            "bots": room["bots"],
+            "leaderboard": leaderboard[:5],
             "food": list(room["food"]),
         }
 
@@ -236,7 +382,7 @@ APP_MANIFEST = json.dumps({
         {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable"},
     ],
 }, ensure_ascii=False).encode("utf-8")
-SERVICE_WORKER = b"""const CACHE_NAME = "games-pwa-v3";
+SERVICE_WORKER = b"""const CACHE_NAME = "games-pwa-v7";
 const APP_SHELL = [
   "/", "/classic", "/arena", "/grid", "/manifest.webmanifest",
   "/icon.svg", "/icon-192.png", "/icon-512.png"
@@ -797,10 +943,13 @@ ARENA_PAGE = r"""<!doctype html>
       padding: 8px 14px; border-radius: 12px; background: #080c1abf; font-weight: 800;
     }
     #leader {
-      display: none; top: 16px; right: 14px; min-width: 150px; padding: 10px 12px;
+      display: none; top: 16px; right: 14px; min-width: 170px; max-width: 230px; padding: 10px 12px;
       border: 1px solid #ffffff18; border-radius: 12px; background: #080c1abf;
       font-size: 12px; line-height: 1.7;
     }
+    #leader ol { margin: 4px 0 0; padding-left: 22px; }
+    #leader li { display: flex; justify-content: space-between; gap: 12px; }
+    #roomStatus { margin-top: 6px; color: #b8c5d8; font-size: 11px; }
     #boost {
       display: none; right: 20px; bottom: max(20px, env(safe-area-inset-bottom));
       width: 86px; height: 64px; border: 1px solid #55e4bd77; border-radius: 18px;
@@ -827,12 +976,12 @@ ARENA_PAGE = r"""<!doctype html>
   <canvas id="arena" aria-label="Snake Arena"></canvas>
   <a id="back" href="/">← Games</a>
   <div id="score">Размер: <span>0</span></div>
-  <div id="leader"></div>
+  <div id="leader"><strong>ТАБЛИЦА ЛИДЕРОВ</strong><ol id="leaderboard"></ol><div id="roomStatus"></div></div>
   <button id="boost" type="button">BOOST</button>
   <section id="menu">
     <div class="card">
       <h1>Snake Arena</h1>
-      <p>Играй вместе: введи одинаковый код комнаты для друзей (PUBLIC — общая комната).<br>
+      <p>Играй с 7 ботами и друзьями: введи одинаковый код комнаты (PUBLIC — общая комната).<br>
         Веди мышью или пальцем. Для ускорения зажми пробел или BOOST справа: нужно больше 14 массы, ускорение тратит массу.</p>
       <input id="playerName" maxlength="16" placeholder="ТВОЁ ИМЯ" autocomplete="off">
       <input id="roomCode" maxlength="16" placeholder="КОД КОМНАТЫ" value="PUBLIC" autocomplete="off" aria-label="Код комнаты">
@@ -842,15 +991,17 @@ ARENA_PAGE = r"""<!doctype html>
   <script>
     const canvas = document.querySelector("#arena"), ctx = canvas.getContext("2d");
     const menu = document.querySelector("#menu"), scoreBox = document.querySelector("#score");
-    const leader = document.querySelector("#leader"), boostButton = document.querySelector("#boost");
+    const leader = document.querySelector("#leader"), leaderboard = document.querySelector("#leaderboard");
+    const roomStatus = document.querySelector("#roomStatus"), boostButton = document.querySelector("#boost");
     const nameInput = document.querySelector("#playerName"), roomInput = document.querySelector("#roomCode");
     const world = {w: 2200, h: 2200}, colors = ["#55e4bd","#72b7ff","#ffca72","#bd9cff","#ff7b99"];
+    const BOT_TRAIL_POINTS = 28;
     const playerId = window.crypto?.randomUUID?.() || `p-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     let dpr = 1, width = innerWidth, height = innerHeight, running = false, boosting = false;
     let mouse = {x: innerWidth, y: innerHeight / 2}, keyboardTarget = null;
     let player, snakes = [], food = [], camera = {x:1100,y:1100}, lastFrame = 0;
     let score = 0, audioContext = null, roomCode = "PUBLIC", syncing = false, pendingArenaSync = null, nextSyncAt = 0;
-    let connectionMessage = "", roomPlayers = 0;
+    let connectionMessage = "", roomPlayers = 0, roomBots = 0;
     function resize() {
       width = innerWidth; height = innerHeight; dpr = Math.min(devicePixelRatio || 1, 2);
       canvas.width = width * dpr; canvas.height = height * dpr;
@@ -909,9 +1060,19 @@ ARENA_PAGE = r"""<!doctype html>
         const remote=snapshot.players.filter(item=>item.id!==playerId&&item.alive).map(item=>({
           ...item,bot:false,target:item.angle,respawnAt:0
         }));
-        snakes=[player,...remote];
+        const bots=snapshot.bots.map(item=>({...item,bot:true,target:item.angle,respawnAt:0}));
+        roomBots=bots.length;
+        snakes=[player,...remote,...bots];
+        leaderboard.replaceChildren(...snapshot.leaderboard.map((entry,index)=>{
+          const row=document.createElement("li"),name=document.createElement("span"),points=document.createElement("span");
+          name.textContent=`${index+1}. ${entry.name}${entry.bot?" (бот)":""}`;
+          points.textContent=entry.score;
+          row.append(name,points);
+          return row;
+        }));
         const own=snapshot.players.find(item=>item.id===playerId);
         if(own){player.mass=own.mass;score=own.score;player.color=own.color;}
+        if(own&&!own.alive&&running) finishRun();
         connectionMessage="";
       } finally {
         syncing=false;
@@ -921,6 +1082,14 @@ ARENA_PAGE = r"""<!doctype html>
           syncArena(pending.reset,pending.alive).catch(error=>console.error("Не удалось синхронизировать онлайн-комнату:",error));
         }
       }
+    }
+    function finishRun() {
+      if(!running)return;
+      running=false;
+      menu.hidden=false;
+      menu.querySelector("p").textContent=`Забег окончен. Ты собрал сфер: ${score}. Попробуй ещё раз!`;
+      menu.querySelector("#play").textContent="ЕЩЁ РАЗ";
+      scoreBox.style.display="none";leader.style.display="none";boostButton.style.display="none";
     }
     function respawnBot(snake) {
       snake.x=random(180,world.w-180);snake.y=random(180,world.h-180);
@@ -961,7 +1130,8 @@ ARENA_PAGE = r"""<!doctype html>
       snake.x=Math.max(18,Math.min(world.w-18,snake.x+Math.cos(snake.angle)*speed*dt));
       snake.y=Math.max(18,Math.min(world.h-18,snake.y+Math.sin(snake.angle)*speed*dt));
       snake.points.unshift({x:snake.x,y:snake.y});
-      while(snake.points.length>Math.floor(25+snake.mass*2)) snake.points.pop();
+      const trailLimit=snake.bot?BOT_TRAIL_POINTS:Math.floor(25+snake.mass*2);
+      while(snake.points.length>trailLimit) snake.points.pop();
     }
     function update(dt) {
       const now=performance.now();
@@ -990,18 +1160,9 @@ ARENA_PAGE = r"""<!doctype html>
           }
           if(hit) {
             if(snake===player) {
-              running=false;
               syncArena(false,false).catch(error=>console.error("Не удалось сообщить серверу о завершении забега:",error));
-              menu.hidden=false;
-              menu.querySelector("p").textContent=`Забег окончен. Ты собрал сфер: ${score}. Попробуй ещё раз!`;
-              menu.querySelector("#play").textContent="ЕЩЁ РАЗ";
-              scoreBox.style.display="none"; leader.style.display="none"; boostButton.style.display="none";
+              finishRun();
               return;
-            }
-            if(snake.bot) {
-              snake.alive=false;snake.respawnAt=now+2200;
-              for(let i=0;i<snake.points.length;i+=5)spawnFood();
-              break;
             }
           }
         }
@@ -1031,7 +1192,7 @@ ARENA_PAGE = r"""<!doctype html>
       }
       if(running) {
         scoreBox.querySelector("span").textContent=score;
-        leader.textContent=`Комната ${roomCode} · ${score} сфер · ${Math.max(0,roomPlayers-1)} игроков${connectionMessage?` · ${connectionMessage}`:""}`;
+        roomStatus.textContent=`${roomCode} · ${Math.max(0,roomPlayers-1)} игроков · ${roomBots} ботов${connectionMessage?` · ${connectionMessage}`:""}`;
       }
     }
     function frame(time) {
