@@ -1,0 +1,8 @@
+services:
+  - type: web
+    name: games-app
+    runtime: python
+    plan: free
+    buildCommand: python -m py_compile Games_app.py
+    startCommand: python Games_app.py
+    healthCheckPath: /healthz
