@@ -1,8 +1,13 @@
 import json
+import math
 import os
+import random
+import re
+import secrets
 import socket
 import ssl
 import struct
+import time
 import webbrowser
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,6 +21,10 @@ BEST_DIR = BASE_DIR / "best"
 BEST_DIR.mkdir(exist_ok=True)
 BEST_SCORE_FILE = BEST_DIR / "best of snake.txt"
 BEST_LOCK = Lock()
+ARENA_LOCK = Lock()
+ARENA_ROOMS = {}
+ARENA_ROOM_PATTERN = re.compile(r"^[A-Z0-9-]{1,16}$")
+ARENA_COLORS = ["#55e4bd", "#72b7ff", "#ffca72", "#bd9cff", "#ff7b99"]
 
 HOST = "0.0.0.0"
 PORT = int(os.environ.get("PORT", os.environ.get("SNAKE_PORT", "8001")))
@@ -42,6 +51,117 @@ def update_best_score(score):
         best = max(read_best_score(), score)
         BEST_SCORE_FILE.write_text(str(best), encoding="utf-8")
         return best
+
+
+def arena_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def sync_arena_player(data):
+    room_code = data.get("room")
+    player_id = data.get("id")
+    if not isinstance(room_code, str) or not ARENA_ROOM_PATTERN.fullmatch(room_code):
+        raise ValueError("Invalid room code")
+    if not isinstance(player_id, str) or not re.fullmatch(r"[a-zA-Z0-9-]{1,40}", player_id):
+        raise ValueError("Invalid player id")
+
+    coordinates = (data.get("x"), data.get("y"), data.get("angle"), data.get("mass"))
+    if not all(arena_number(value) for value in coordinates):
+        raise ValueError("Invalid player coordinates")
+    raw_points = data.get("points")
+    if not isinstance(raw_points, list) or len(raw_points) > 260:
+        raise ValueError("Invalid player trail")
+    points = []
+    for point in raw_points:
+        if not isinstance(point, dict) or not arena_number(point.get("x")) or not arena_number(point.get("y")):
+            raise ValueError("Invalid player trail point")
+        points.append({
+            "x": max(0, min(2200, float(point["x"]))),
+            "y": max(0, min(2200, float(point["y"]))),
+        })
+
+    name = data.get("name", "Игрок")
+    if not isinstance(name, str):
+        raise ValueError("Invalid player name")
+    name = name.strip()[:16] or "Игрок"
+    alive = data.get("alive", True)
+    reset = data.get("reset", False)
+    if not isinstance(alive, bool) or not isinstance(reset, bool):
+        raise ValueError("Invalid player state")
+
+    now = time.time()
+    with ARENA_LOCK:
+        for old_code, old_room in list(ARENA_ROOMS.items()):
+            old_room["players"] = {
+                key: value for key, value in old_room["players"].items()
+                if now - value["seen"] < 12
+            }
+            if not old_room["players"] and now - old_room["updated"] > 60:
+                del ARENA_ROOMS[old_code]
+
+        room = ARENA_ROOMS.get(room_code)
+        if room is None:
+            room = {
+                "players": {},
+                "food": [],
+                "updated": now,
+            }
+            for _ in range(260):
+                room["food"].append({
+                    "id": secrets.token_hex(8),
+                    "x": random.uniform(30, 2170),
+                    "y": random.uniform(30, 2170),
+                    "color": random.choice(ARENA_COLORS),
+                    "r": random.uniform(4, 8),
+                })
+            ARENA_ROOMS[room_code] = room
+
+        current = room["players"].get(player_id)
+        color = current["color"] if current else random.choice(ARENA_COLORS)
+        score = 0 if reset or current is None else current["score"]
+        player = {
+            "id": player_id,
+            "name": name,
+            "x": max(0, min(2200, float(data["x"]))),
+            "y": max(0, min(2200, float(data["y"]))),
+            "angle": float(data["angle"]),
+            "mass": 10.0 if reset else max(10.0, min(5000.0, float(data["mass"]))),
+            "score": score,
+            "alive": alive,
+            "color": color,
+            "points": points,
+            "seen": now,
+        }
+        room["players"][player_id] = player
+
+        if alive:
+            remaining_food = []
+            collected = 0
+            for pellet in room["food"]:
+                if math.hypot(player["x"] - pellet["x"], player["y"] - pellet["y"]) < 20 + pellet["r"]:
+                    collected += 1
+                else:
+                    remaining_food.append(pellet)
+            room["food"] = remaining_food
+            for _ in range(collected):
+                player["mass"] = min(5000.0, player["mass"] + 0.4)
+                player["score"] += 1
+                room["food"].append({
+                    "id": secrets.token_hex(8),
+                    "x": random.uniform(30, 2170),
+                    "y": random.uniform(30, 2170),
+                    "color": random.choice(ARENA_COLORS),
+                    "r": random.uniform(4, 8),
+                })
+
+        room["updated"] = now
+        return {
+            "players": [
+                {key: value for key, value in other.items() if key != "seen"}
+                for other in room["players"].values()
+            ],
+            "food": list(room["food"]),
+        }
 
 
 def make_app_icon(size):
@@ -712,8 +832,10 @@ ARENA_PAGE = r"""<!doctype html>
   <section id="menu">
     <div class="card">
       <h1>Snake Arena</h1>
-      <p>Собирай светящиеся сферы, расти и избегай следов соперников.<br>Веди мышью или пальцем. Удерживай пробел / BOOST для ускорения.</p>
+      <p>Играй вместе: введи одинаковый код комнаты для друзей (PUBLIC — общая комната).<br>
+        Веди мышью или пальцем. Для ускорения зажми пробел или BOOST справа: нужно больше 14 массы, ускорение тратит массу.</p>
       <input id="playerName" maxlength="16" placeholder="ТВОЁ ИМЯ" autocomplete="off">
+      <input id="roomCode" maxlength="16" placeholder="КОД КОМНАТЫ" value="PUBLIC" autocomplete="off" aria-label="Код комнаты">
       <button id="play" type="button">НАЧАТЬ ЗАБЕГ</button>
     </div>
   </section>
@@ -721,12 +843,14 @@ ARENA_PAGE = r"""<!doctype html>
     const canvas = document.querySelector("#arena"), ctx = canvas.getContext("2d");
     const menu = document.querySelector("#menu"), scoreBox = document.querySelector("#score");
     const leader = document.querySelector("#leader"), boostButton = document.querySelector("#boost");
-    const nameInput = document.querySelector("#playerName");
+    const nameInput = document.querySelector("#playerName"), roomInput = document.querySelector("#roomCode");
     const world = {w: 2200, h: 2200}, colors = ["#55e4bd","#72b7ff","#ffca72","#bd9cff","#ff7b99"];
+    const playerId = window.crypto?.randomUUID?.() || `p-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     let dpr = 1, width = innerWidth, height = innerHeight, running = false, boosting = false;
     let mouse = {x: innerWidth, y: innerHeight / 2}, keyboardTarget = null;
     let player, snakes = [], food = [], camera = {x:1100,y:1100}, lastFrame = 0;
-    let score = 0, audioContext = null;
+    let score = 0, audioContext = null, roomCode = "PUBLIC", syncing = false, pendingArenaSync = null, nextSyncAt = 0;
+    let connectionMessage = "", roomPlayers = 0;
     function resize() {
       width = innerWidth; height = innerHeight; dpr = Math.min(devicePixelRatio || 1, 2);
       canvas.width = width * dpr; canvas.height = height * dpr;
@@ -741,15 +865,62 @@ ARENA_PAGE = r"""<!doctype html>
     function spawnFood(count=1) {
       for(let i=0;i<count;i++) food.push({x:random(30,world.w-30),y:random(30,world.h-30),color:colors[Math.random()*colors.length|0],r:random(4,8)});
     }
-    function startGame() {
+    async function startGame() {
+      const requestedRoom = roomInput.value.trim().toUpperCase() || "PUBLIC";
+      if (!/^[A-Z0-9-]{1,16}$/.test(requestedRoom)) {
+        menu.querySelector("p").textContent = "Код комнаты: до 16 латинских букв, цифр или дефисов.";
+        return;
+      }
+      const playButton = document.querySelector("#play");
+      playButton.disabled = true;
+      roomCode = requestedRoom;
       score=0; food=[]; snakes=[]; boosting=false; keyboardTarget=null;
       player=makeSnake(nameInput.value.trim()||"Игрок",false,world.w/2,world.h/2,colors[0]);
       snakes.push(player);
-      const names=["Nova","Orbit","Pixel","Mango","Luna","Comet","Rex"];
-      names.forEach((name,i)=>snakes.push(makeSnake(name,true,random(250,1950),random(250,1950),colors[(i+1)%colors.length])));
-      spawnFood(260); camera={x:player.x,y:player.y}; running=true; lastFrame=performance.now();
-      menu.hidden=true; scoreBox.style.display="block"; leader.style.display="block"; boostButton.style.display="block";
-      requestAnimationFrame(frame);
+      camera={x:player.x,y:player.y};running=true;lastFrame=performance.now();
+      menu.hidden=true;scoreBox.style.display="block";leader.style.display="block";boostButton.style.display="block";
+      connectionMessage="Подключаемся…";
+      try {
+        await syncArena(true);
+        nextSyncAt=performance.now()+180;
+        requestAnimationFrame(frame);
+      } catch(error) {
+        console.error("Не удалось подключиться к онлайн-комнате:",error);
+        running=false;menu.hidden=false;scoreBox.style.display="none";leader.style.display="none";boostButton.style.display="none";
+        menu.querySelector("p").textContent="Не удалось подключиться. Проверь интернет и попробуй снова.";
+      } finally {
+        playButton.disabled=false;
+      }
+    }
+    async function syncArena(reset=false,alive=true) {
+      if(syncing) {
+        pendingArenaSync={reset,alive};
+        return;
+      }
+      syncing=true;
+      try {
+        const response=await fetch("/api/arena",{method:"POST",headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({room:roomCode,id:playerId,name:player.name,x:player.x,y:player.y,angle:player.angle,
+            mass:player.mass,score,alive,reset,points:player.points.slice(0,260)})});
+        if(!response.ok)throw new Error(`Arena API вернул HTTP ${response.status}`);
+        const snapshot=await response.json();
+        food=snapshot.food;
+        roomPlayers=snapshot.players.filter(item=>item.alive).length;
+        const remote=snapshot.players.filter(item=>item.id!==playerId&&item.alive).map(item=>({
+          ...item,bot:false,target:item.angle,respawnAt:0
+        }));
+        snakes=[player,...remote];
+        const own=snapshot.players.find(item=>item.id===playerId);
+        if(own){player.mass=own.mass;score=own.score;player.color=own.color;}
+        connectionMessage="";
+      } finally {
+        syncing=false;
+        if(pendingArenaSync) {
+          const pending=pendingArenaSync;
+          pendingArenaSync=null;
+          syncArena(pending.reset,pending.alive).catch(error=>console.error("Не удалось синхронизировать онлайн-комнату:",error));
+        }
+      }
     }
     function respawnBot(snake) {
       snake.x=random(180,world.w-180);snake.y=random(180,world.h-180);
@@ -795,19 +966,18 @@ ARENA_PAGE = r"""<!doctype html>
     function update(dt) {
       const now=performance.now();
       snakes.forEach(snake=>{
-        if(!snake.alive&&snake.bot&&now>=snake.respawnAt)respawnBot(snake);
-        steer(snake,dt);
+        if(snake===player)steer(snake,dt);
       });
+      if(now>=nextSyncAt&&!syncing) {
+        nextSyncAt=now+180;
+        syncArena().catch(error=>{
+          console.error("Соединение с онлайн-комнатой потеряно:",error);
+          connectionMessage="Нет связи с сервером…";
+        });
+      }
       for(let i=food.length-1;i>=0;i--) {
         const pellet=food[i];
-        for(const snake of snakes) {
-          if(!snake.alive)continue;
-          if(Math.hypot(snake.x-pellet.x,snake.y-pellet.y)<20+pellet.r) {
-            snake.mass+=.4;
-            if(snake===player) score++;
-            food.splice(i,1); spawnFood(); break;
-          }
-        }
+        if(Math.hypot(player.x-pellet.x,player.y-pellet.y)<20+pellet.r)food.splice(i,1);
       }
       if(boosting&&player.mass>10) player.mass=Math.max(10,player.mass-dt*1.1);
       for(const snake of snakes) {
@@ -820,15 +990,19 @@ ARENA_PAGE = r"""<!doctype html>
           }
           if(hit) {
             if(snake===player) {
-              running=false; menu.hidden=false;
+              running=false;
+              syncArena(false,false).catch(error=>console.error("Не удалось сообщить серверу о завершении забега:",error));
+              menu.hidden=false;
               menu.querySelector("p").textContent=`Забег окончен. Ты собрал сфер: ${score}. Попробуй ещё раз!`;
               menu.querySelector("#play").textContent="ЕЩЁ РАЗ";
               scoreBox.style.display="none"; leader.style.display="none"; boostButton.style.display="none";
               return;
             }
-            snake.alive=false;snake.respawnAt=now+2200;
-            for(let i=0;i<snake.points.length;i+=5)spawnFood();
-            break;
+            if(snake.bot) {
+              snake.alive=false;snake.respawnAt=now+2200;
+              for(let i=0;i<snake.points.length;i+=5)spawnFood();
+              break;
+            }
           }
         }
       }
@@ -857,7 +1031,7 @@ ARENA_PAGE = r"""<!doctype html>
       }
       if(running) {
         scoreBox.querySelector("span").textContent=score;
-        leader.textContent=`ТЫ — ${score} сфер · ${snakes.filter(snake=>snake.alive&&snake!==player).length} соперников`;
+        leader.textContent=`Комната ${roomCode} · ${score} сфер · ${Math.max(0,roomPlayers-1)} игроков${connectionMessage?` · ${connectionMessage}`:""}`;
       }
     }
     function frame(time) {
@@ -871,12 +1045,14 @@ ARENA_PAGE = r"""<!doctype html>
     addEventListener("touchmove",event=>{keyboardTarget=null;if(event.touches.length)mouse={x:event.touches[0].clientX,y:event.touches[0].clientY};},{passive:true});
     addEventListener("keydown",event=>{
       if(event.code==="Space"){event.preventDefault();boosting=true;}
-      const dirs={ArrowUp:-Math.PI/2,ArrowDown:Math.PI/2,ArrowLeft:Math.PI,ArrowRight:0,w:-Math.PI/2,s:Math.PI/2,a:Math.PI,d:0};
-      if(dirs[event.key]!==undefined&&player){event.preventDefault();keyboardTarget=dirs[event.key];}
+      const dirs={ArrowUp:-Math.PI/2,ArrowDown:Math.PI/2,ArrowLeft:Math.PI,ArrowRight:0,KeyW:-Math.PI/2,KeyS:Math.PI/2,KeyA:Math.PI,KeyD:0};
+      if(dirs[event.code]!==undefined&&player){event.preventDefault();keyboardTarget=dirs[event.code];}
     });
     addEventListener("keyup",event=>{if(event.code==="Space")boosting=false;});
     boostButton.addEventListener("pointerdown",event=>{event.preventDefault();boosting=true;});
+    boostButton.addEventListener("pointercancel",()=>{boosting=false;});
     addEventListener("pointerup",()=>{boosting=false;});
+    addEventListener("blur",()=>{boosting=false;});
     addEventListener("resize",resize);
     resize();draw();
     if("serviceWorker" in navigator)navigator.serviceWorker.register("/service-worker.js").catch(error=>console.error("Не удалось зарегистрировать service worker:",error));
@@ -1236,7 +1412,27 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_POST(self):
-        if urlsplit(self.path).path != "/api/best":
+        path = urlsplit(self.path).path
+        if path == "/api/arena":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 32768:
+                    self.send_error(413)
+                    return
+                data = json.loads(self.rfile.read(length).decode("utf-8"))
+                if not isinstance(data, dict):
+                    self.send_error(400)
+                    return
+                snapshot = sync_arena_player(data)
+                self.send_body(
+                    json.dumps(snapshot, separators=(",", ":")).encode("utf-8"),
+                    "application/json; charset=utf-8",
+                    "no-store",
+                )
+            except (ValueError, TypeError, json.JSONDecodeError):
+                self.send_error(400)
+            return
+        if path != "/api/best":
             self.send_error(404)
             return
         try:
